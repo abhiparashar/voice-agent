@@ -6,7 +6,7 @@ _As of 2026-12-08 · owner: @abhiparashar_
 
 Goal: build a self-hosted, production-grade cascaded voice agent (streaming STT → open-weight LLM → streaming TTS) for Indian English, Hindi, Tamil, Marathi and Hinglish. It must reach ≤ 600 ms p50 server-side voice-to-voice latency, which is about 1 s on a phone call.
 
-- **In scope:** telephony (SIP/PSTN) and WebRTC, turn detection and barge-in, tool calling, observability, evaluation, autoscaling, and the data flywheel.
+- **In scope:** telephony (SIP/PSTN) and WebRTC, turn detection and barge-in, tool calling, a **RAG knowledge layer** for policy, FAQ and product questions, **GPU optimization** of every model service (profiling, quantization, speculative decoding, CUDA graphs, custom Triton kernels, GPU sharing), observability, evaluation, autoscaling, and the data flywheel.
 - **Out of scope for v1:** speech-to-speech and audio-native models (tracked as experiments only), cloning real people's voices, and languages beyond these five.
 - **Assumptions (change if wrong):**
   - Cloud GPUs of L40S or H100 class in an Indian region.
@@ -33,8 +33,9 @@ Goal: build a self-hosted, production-grade cascaded voice agent (streaming STT 
 | LLM time-to-first-token | 150–250 ms | Prefix caching, FP8, few active parameters |
 | TTS time-to-first-audio | ~110 ms | Maya 2 Native: p50 111 ms at 224 streams on one H100 NVL |
 | Agent overhead and in-cluster network | ≤ 50 ms | Co-located services, persistent gRPC/WebSocket connections |
+| RAG retrieval (knowledge turns only) | ≤ 80 ms p95, mostly hidden | Prefetch on pass-1 partials, GPU-batched embedder + reranker, per-call and semantic caches |
 
-The stages add up to 560–760 ms. Hitting 600 ms therefore requires the low end of the endpointing and LLM ranges, which is why turn detection and LLM serving get the most engineering time.
+The stages add up to 560–760 ms on a normal turn. On knowledge turns, retrieval runs in parallel with endpointing (prefetched from partial transcripts), so it should add little or nothing if prefetch hits. Hitting 600 ms therefore requires the low end of the endpointing and LLM ranges, which is why turn detection and LLM serving get the most engineering time.
 
 ## Architecture at a glance
 
@@ -54,16 +55,20 @@ flowchart TB
     S2["STT pass 2<br/>final at end of turn"]
     LLM["LLM<br/>vLLM, FP8"]
     TTS["TTS<br/>Maya 2 Native"]
+    RAG["RAG<br/>embedder + reranker (GPU)<br/>hybrid index (Qdrant)"]
   end
   subgraph DC["Data and control planes"]
     FLY["Data flywheel<br/>record, redact, label, fine-tune, gate"]
-    OBS["Observability<br/>OpenTelemetry, Prometheus, alerts"]
+    OBS["Observability<br/>OpenTelemetry, Prometheus, DCGM"]
+    KB["Knowledge ingestion<br/>docs → chunks → index"]
   end
   SFU <-->|audio in and out| DN
   DLG <-->|streams, cancellable| S1
   DLG <--> S2
   DLG <--> LLM
+  DLG <-->|search_knowledge| RAG
   NRM <--> TTS
+  KB --> RAG
   Agent -->|traces, recordings| DC
   Inference --> DC
 ```
@@ -95,6 +100,12 @@ Every layer has a v1 pick and a fallback. Where a license may block the v1 pick,
 | LLM serving | vLLM: FP8, prefix caching, speculative decoding | SGLang | Continuous batching, OpenAI-compatible API |
 | Text normalization | Our own per-language normalizer + script contract | — | Numbers, ₹, dates and IDs are where TTS breaks most |
 | TTS | Maya 2 Native (Apache-2.0) | svara-TTS (LoRA brand voice); Piper (CPU tier) | 12 languages incl. hi/ta/mr/en, WebSocket streaming, continuous batching |
+| RAG embeddings | Multilingual embedder benchmarked on our KB (candidates: BGE-M3, multilingual-e5-large-instruct; check current Indic retrieval leaderboards) | Per-language embedders | Must handle Hindi, Tamil, Marathi, English and romanized Hinglish queries |
+| RAG reranker | Multilingual cross-encoder (candidate: bge-reranker-v2-m3) | No reranker, fusion only | Lifts top-3 precision so the LLM sees fewer, better passages |
+| Vector + keyword index | Qdrant (dense + sparse hybrid) | pgvector + Postgres full-text | Hybrid search, payload filters (language, product, validity dates) |
+| GPU profiling | Nsight Systems, Nsight Compute, PyTorch profiler, DCGM exporter | — | Every optimization starts from a profile, not a guess |
+| GPU runtime | CUDA graphs, torch.compile, TensorRT / TensorRT-LLM where supported, custom Triton kernels | — | Remove launch overhead, fuse memory-bound ops |
+| GPU sharing | NVIDIA MPS for small co-located models; MIG on H100 for isolation | Separate GPUs | Packs STT + embedder + reranker onto one GPU without starving any |
 | Dialog state | Redis | — | Lets a call recover if its worker dies |
 | Platform | Kubernetes, one GPU node pool per model service | — | Each pool scales on its own |
 | Observability | OpenTelemetry, Prometheus, Grafana, Loki | — | One trace per turn across all services |
@@ -115,8 +126,11 @@ voice-agent/
     stt-final/        pass-2 offline server (gRPC, dynamic batching)
     tts/              Maya 2 Native server wrapper (WebSocket)
     llm/              vLLM configs, chat templates, tool-parser tests
+    rag/              retrieval server: embedder + reranker + hybrid search
+  kb/                 knowledge ingestion: parse, clean, chunk, embed, index
+  perf/               profiles, benchmarks, Triton kernels, optimization reports
   tools/              mock and real tool backends
-  eval/               STT WER, TTS CER/MOS, LLM harness, simulated calls
+  eval/               STT WER, TTS CER/MOS, LLM harness, RAG evals, simulated calls
   load/               load generator + SIP call generator
   data/               flywheel: ingest, label, train, release
   deploy/             Helm charts, Terraform, GPU node pools
@@ -130,10 +144,11 @@ voice-agent/
 | LLM | HTTP SSE (OpenAI chat completions) | Messages, tools, stable system prompt for prefix caching | Tokens + tool calls | Abort mid-stream on barge-in |
 | TTS | WebSocket | Text clause by clause + voice + language + context ID | 24 kHz PCM in 80 ms frames | Cancel and flush by context ID |
 | Tools | HTTP/gRPC | JSON arguments | JSON result | 2 s timeout; filler audio after 300 ms |
+| RAG | gRPC | Query text + language + call context (product, customer segment); `Prefetch` with partial text | Top-k passages with IDs, scores, source and validity dates | p95 ≤ 80 ms; prefetch results cached per turn; language and validity filters |
 
 **Event model:** each turn emits timestamped events on one OpenTelemetry trace keyed by `call_id` and `turn_id`:
 
-`speech_start` → `partial` → `end_of_turn` → `final_transcript` → `llm_first_token` → `first_clause` → `tts_first_audio` → `playback_start`, plus `barge_in` and `turn_end`.
+`speech_start` → `partial` → `end_of_turn` → `final_transcript` → `llm_first_token` → `first_clause` → `tts_first_audio` → `playback_start`, plus `rag_prefetch`, `rag_result`, `barge_in` and `turn_end`.
 
 Every latency metric in this plan is a difference between two of these events.
 
@@ -141,18 +156,19 @@ Every latency metric in this plan is a difference between two of these events.
 
 ## Build roadmap
 
-The build takes about 16 weeks for two engineers. Each phase ends at a measurable gate, and the latency target tightens from 800 ms to 600 ms as the phases progress. Phases 2 to 5 overlap.
+The build takes about 18 weeks for two engineers. Each phase ends at a measurable gate, and the latency target tightens from 800 ms to 600 ms as the phases progress. Phases 2 to 6 overlap: RAG (phase 4) and GPU optimization (phase 6) run as their own workstreams.
 
-| Phase | W1 | W2 | W3 | W4 | W5 | W6 | W7 | W8 | W9 | W10 | W11 | W12 | W13 | W14 | W15 | W16 | Exit gate |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 · Skeleton | ■ | ■ | | | | | | | | | | | | | | | Hindi call end to end |
-| 2 · Real-time behaviour | | | ■ | ■ | ■ | | | | | | | | | | | | ≤ 800 ms p50 server-side |
-| 3 · Model services | | | | ■ | ■ | ■ | ■ | | | | | | | | | | Contract tests pass |
-| 4 · Evaluation + CI gates | | | | | ■ | ■ | ■ | ■ | ■ | ■ | | | | | | | LLM picked, gates in CI |
-| 5 · Inference optimization | | | | | | | ■ | ■ | ■ | | | | | | | | ≤ 600 ms p50, p95 known |
-| 6 · Scale and reliability | | | | | | | | | | ■ | ■ | ■ | | | | | p95 ≤ 900 ms at 100 calls |
-| 7 · Data flywheel | | | | | | | | | | | | ■ | ■ | ■ | ■ | | Tuned STT beats base |
-| 8 · Hardening and launch | | | | | | | | | | | | | | | ■ | ■ | Canary meets SLOs 1 week |
+| Phase | W1 | W2 | W3 | W4 | W5 | W6 | W7 | W8 | W9 | W10 | W11 | W12 | W13 | W14 | W15 | W16 | W17 | W18 | Exit gate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 · Skeleton | ■ | ■ | | | | | | | | | | | | | | | | | Hindi call end to end |
+| 2 · Real-time behaviour | | | ■ | ■ | ■ | | | | | | | | | | | | | | ≤ 800 ms p50 server-side |
+| 3 · Model services | | | | ■ | ■ | ■ | ■ | | | | | | | | | | | | Contract tests pass |
+| 4 · RAG knowledge layer | | | | | | ■ | ■ | ■ | ■ | | | | | | | | | | recall@5 ≥ 90%, p95 ≤ 80 ms |
+| 5 · Evaluation + CI gates | | | | | ■ | ■ | ■ | ■ | ■ | ■ | ■ | | | | | | | | LLM picked, gates in CI |
+| 6 · GPU optimization | | | | | | | | ■ | ■ | ■ | ■ | ■ | | | | | | | ≤ 600 ms p50; perf report per service |
+| 7 · Scale and reliability | | | | | | | | | | | | ■ | ■ | ■ | | | | | p95 ≤ 900 ms at 100 calls |
+| 8 · Data flywheel | | | | | | | | | | | | | | ■ | ■ | ■ | ■ | | Tuned STT beats base |
+| 9 · Hardening and launch | | | | | | | | | | | | | | | | | ■ | ■ | Canary meets SLOs 1 week |
 
 1. **Skeleton (W1–2)**
    - Docker Compose dev stack: LiveKit server, livekit-sip, Redis and one agent worker.
@@ -172,28 +188,37 @@ The build takes about 16 weeks for two engineers. Each phase ends at a measurabl
    - vLLM deployments for the LLM candidates.
    - Tamil and Marathi added end to end.
    - Gate: cancel, backpressure and timeout contract tests pass.
-4. **Evaluation + CI gates (W5–10)**
-   - Run the [LLM evaluation plan](llm-eval-plan.md).
-   - STT WER harness on 8 kHz and wideband audio; TTS CER and listening tests.
+4. **RAG knowledge layer (W6–9)**
+   - Knowledge ingestion pipeline (`kb/`): parse policies, FAQs, product data → clean → chunk for spoken answers → embed → index, with versioned indexes.
+   - Retrieval service (`services/rag/`): hybrid BM25 + dense search, reciprocal-rank fusion, multilingual reranker, language and validity filters.
+   - `search_knowledge` tool in the agent, prefetch on pass-1 partials, per-call and semantic caches.
+   - Grounded answering: policy answers only from retrieved passages; "transfer to a human" when nothing relevant is found.
+   - RAG eval set: 300 questions per language, including romanized Hinglish and ASR-noisy queries.
+   - Gate: recall@5 ≥ 90%, faithfulness ≥ 95%, retrieval p95 ≤ 80 ms.
+5. **Evaluation + CI gates (W5–11)**
+   - Run the [LLM evaluation plan](llm-eval-plan.md), including knowledge-turn scenarios that use RAG.
+   - STT WER harness on 8 kHz and wideband audio; TTS CER and listening tests; RAG retrieval and faithfulness evals.
    - 100-call end-to-end regression set using simulated callers.
    - Gate: LLM chosen; release gate running in CI.
-5. **Inference optimization (W7–9)**
-   - LLM: FP8, prefix caching, speculative decoding, batch limits; start the LLM speculatively on the pass-1 transcript.
-   - STT: chunk and lookahead sweeps; TensorRT where the model supports it.
-   - TTS: first-clause sizing and a concurrency sweep.
-   - Gate: ≤ 600 ms p50, p95 measured.
-6. **Scale and reliability (W10–12)**
+6. **GPU optimization (W8–12)**
+   - Baseline profile of every GPU service with Nsight Systems / PyTorch profiler; roofline analysis of the hottest kernels with Nsight Compute.
+   - LLM: FP8 / NVFP4 quantization with per-language quality checks, prefix caching, speculative decoding (MTP / EAGLE) with acceptance-rate tracking, chunked prefill, batch-size vs p95 TTFT curve, speculative start on the pass-1 transcript.
+   - STT and TTS: CUDA graphs for fixed-shape streaming steps, torch.compile, TensorRT export where supported, batching-window tuning, chunk and lookahead sweeps, first-clause sizing.
+   - One custom Triton kernel in the hot path (e.g. fused audio resample + normalize, or a fused norm/activation in the TTS decoder) that beats the PyTorch baseline.
+   - GPU sharing: STT pass 1 + pass 2 + RAG embedder and reranker on one GPU with MPS; test MIG partitions on H100; measure interference.
+   - Gate: ≤ 600 ms p50 server-side; a before/after perf report in `perf/` for every GPU service; streams per GPU and GPUs per 100 calls measured.
+7. **Scale and reliability (W12–14)**
    - Helm charts, GPU node pools, autoscaling on streams and queue depth, warm pools.
    - Admission control, graceful drain, call recovery from Redis.
    - SIP load test to 150 concurrent calls; chaos tests.
    - Gate: p95 ≤ 900 ms at 100 concurrent calls.
-7. **Data flywheel (W12–15)**
+8. **Data flywheel (W14–17)**
    - Consent and recording, redaction pipeline, labelling tool, versioned datasets.
-   - First STT fine-tune on 8 kHz call audio; turn-detector fine-tune.
+   - First STT fine-tune on 8 kHz call audio; turn-detector fine-tune; RAG gap analysis (questions with no good passage feed KB updates).
    - Gate: the tuned STT beats the base model on our own calls.
-8. **Hardening and launch (W15–16)**
+9. **Hardening and launch (W17–18)**
    - Authentication on every model service (Maya's server ships without any).
-   - Network policies, secrets handling and a PII audit.
+   - Network policies, secrets handling and a PII audit (including the knowledge base).
    - Runbooks, on-call alerts, a 5% canary for one week, then full rollout.
    - Gate: the canary meets every SLO for a week.
 
@@ -253,9 +278,56 @@ Each component below lists the decisions to make and the traps to avoid. Turn de
 - Keep a pronunciation lexicon for brand names. URLs and long digit strings are known weak spots, so the normalizer must handle them before TTS sees them.
 - The model adds no audio watermark, so disclose up front that the caller is speaking to an AI assistant.
 
+### RAG for voice
+
+Voice RAG differs from chat RAG in three ways: a hard latency budget, answers that must be *spoken* in one or two sentences, and queries that arrive as noisy, code-mixed transcripts.
+
+- **When it runs:** only on knowledge turns. The LLM calls a `search_knowledge` tool for policy, FAQ and product questions; normal dialog turns skip retrieval entirely.
+- **Ingestion (`kb/`):**
+  - Sources: policies, FAQs, product catalogue, SOPs.
+  - Clean, then chunk for speech: one answerable fact per chunk, roughly 100–250 tokens, with title and section path kept as context.
+  - Metadata on every chunk: language, product, customer segment, valid-from/valid-to dates, source ID.
+  - Versioned indexes with one-command rollback; re-index on every source change.
+- **Retrieval (`services/rag/`):**
+  - Hybrid search: sparse/BM25 + dense vectors, merged with reciprocal-rank fusion.
+  - Rerank the top ~20 with a multilingual cross-encoder; pass the top 3 to the LLM.
+  - Filter by language and validity date so expired policies never reach the caller.
+  - Hinglish: query both as transcribed and transliterated (romanized → Devanagari); test which works better for the chosen embedder.
+- **Latency tricks:**
+  - Prefetch: when the turn detector's end-of-turn probability rises, query with the pass-1 partial; reuse the result if the final transcript is close enough.
+  - Per-call cache (callers repeat themselves) and a semantic cache for the most frequent questions.
+  - Embedder and reranker run batched on the GPU in the inference plane, sharing a GPU with STT via MPS.
+- **Grounded spoken answers:**
+  - For policy questions the LLM answers only from retrieved passages, in 1–2 sentences, with no lists or URLs read aloud.
+  - Passage IDs are logged with the turn for audit, never spoken.
+  - Nothing relevant retrieved → say so and offer a transfer to a human; never improvise policy.
+- **Evals:** 300 questions per language (generated, then native-speaker reviewed), including romanized Hinglish and ASR-noisy variants. Track recall@k, MRR, faithfulness, answer correctness and retrieval latency.
+
+### GPU optimization
+
+Every optimization follows the same loop: **profile → form a hypothesis → change one thing → measure → write it up**. Each round produces a short report in `perf/<service>/<date>.md` with the profile, the change, before/after numbers and quality checks.
+
+- **Tooling:**
+  - Nsight Systems for timelines: CPU/GPU gaps, kernel-launch overhead, synchronization stalls.
+  - Nsight Compute for per-kernel analysis: roofline position, memory throughput, occupancy.
+  - PyTorch profiler for framework-level hotspots; DCGM exporter for SM utilization, memory bandwidth and power in Prometheus.
+- **LLM (decode is memory-bandwidth bound, prefill is compute bound):**
+  - FP8 / NVFP4 weights with a per-language quality check; Tamil and Marathi often lose more than English.
+  - Speculative decoding (MTP drafters for Gemma 4, EAGLE or n-gram for others); track the acceptance rate, not just tokens/s.
+  - Prefix caching, chunked prefill, KV-cache sizing; plot the batch-size vs p95 TTFT curve to choose `max-num-seqs`.
+- **STT and TTS (many small fixed-shape steps):**
+  - CUDA graphs to remove per-step launch overhead; torch.compile; TensorRT export where the model supports it.
+  - Tune the dynamic-batching window: a longer window means more throughput but adds latency to every stream.
+- **Custom kernel:** write at least one Triton kernel in a real hot path (for example a fused audio resample + normalize, or a fused norm/activation in the TTS decoder) and benchmark it against the PyTorch baseline.
+- **GPU sharing:**
+  - NVIDIA MPS to co-locate small models (STT pass 1, pass 2, RAG embedder, reranker) on one GPU.
+  - MIG partitions on H100 when a noisy neighbour must not affect latency.
+  - Measure interference: p95 of each service alone vs. co-located.
+- **Capacity math:** use Little's law (concurrency = arrival rate × time in system) to turn per-GPU throughput into GPUs per 100 calls and cost per call-minute.
+
 ## Infrastructure and capacity
 
-v1 needs roughly 5–6 GPUs for 100 concurrent calls, including one spare per pool. Every pool scales on its own load signal. Treat the sizing below as an estimate until the Phase 6 load test replaces it.
+v1 needs roughly 5–7 GPUs for 100 concurrent calls, including one spare per pool; the RAG embedder and reranker share the STT GPU via MPS unless Phase 6 shows interference. Every pool scales on its own load signal. Treat the sizing below as an estimate until the Phase 7 load test replaces it.
 
 | Node pool | Runs | Hardware (assumed) | Scales on |
 | --- | --- | --- | --- |
@@ -264,6 +336,7 @@ v1 needs roughly 5–6 GPUs for 100 concurrent calls, including one spare per po
 | STT | Pass-1 streaming + pass-2 final | 1 L40S or H100, + 1 spare | Active streams |
 | LLM | vLLM replicas | 1–2 H100 or L40S per replica, + 1 spare | Queue depth and p95 TTFT |
 | TTS | Maya 2 Native | 1 H100, + 1 spare | Active streams |
+| RAG | Embedder + reranker (GPU, shared with STT via MPS); Qdrant (CPU, memory-heavy nodes) | Shared GPU; 3-node Qdrant | Knowledge-turn QPS and p95 retrieval latency |
 | Batch | Evals, labelling, fine-tuning | Spot GPUs | Job queue |
 
 **Sizing logic for 100 concurrent calls (estimates):**
@@ -292,6 +365,8 @@ Every call produces one trace, and no release ships without passing its eval gat
 - STT confidence and the pass-2 fallback rate.
 - LLM TTFT, tool error and timeout rates, and script-rule violations.
 - TTS time-to-first-audio and active streams; GPU utilization and queue depth per pool.
+- RAG: retrieval p95, prefetch hit rate, cache hit rate, no-result rate (a proxy for knowledge gaps).
+- GPU (DCGM): SM utilization, memory bandwidth, memory used, power and temperature per GPU and per MPS client.
 - Cost per call-minute.
 
 **Alerts:** p95 voice-to-voice over 900 ms for 5 minutes; call setup failures over 0.1%; error rate over 1% on any model service; SIP trunk errors; GPU memory over 90%.
@@ -310,6 +385,8 @@ Every call produces one trace, and no release ships without passing its eval gat
 
 - STT: our own call audio, plus Vistaar (Indic languages), Svarah (Indian English), Voice of India and CS-FLEURS (code-switching).
 - LLM: the 600-conversation set from the [LLM evaluation plan](llm-eval-plan.md).
+- RAG: 300 questions per language with gold passages (recall@k, MRR, faithfulness, answer correctness).
+- Performance: a fixed benchmark per GPU service (streams per GPU, p95 at target load) re-run on every model or runtime change.
 - TTS: native-speaker listening tests in Tamil and Marathi every quarter.
 
 A release is blocked if any language regresses by more than 2 points against the current production version.
@@ -347,6 +424,10 @@ The biggest risks are licensing and Tamil/Marathi quality. Both have fallbacks t
 | Agent interrupts itself (echo on phone lines) | Broken conversations | Higher VAD threshold during playback; check echo on PSTN calls |
 | A model project is retired or unmaintained | Forced migration | Every model behind an interface; re-evaluate the field quarterly |
 | Cost per minute creeps up | Margin loss | Track cost per call-minute weekly beside latency |
+| RAG states a wrong or expired policy | Compliance and trust damage | Grounded-only answers, validity-date filters, faithfulness eval in CI, transfer when nothing matches |
+| Stale knowledge base | Agent gives outdated answers | Re-index on source change, versioned indexes, KB owner per source |
+| GPU sharing interference | p95 spikes for co-located services | Measure alone vs co-located; MIG isolation or separate GPUs if the gap exceeds budget |
+| Quantization hurts Indic quality | Silent drop in Tamil/Marathi | Per-language quality check on every precision change |
 
 **Open questions**
 
@@ -356,6 +437,7 @@ The biggest risks are licensing and Tamil/Marathi quality. Both have fallbacks t
 - [ ] Hinglish script convention: Devanagari with Latin English words, or fully romanized?
 - [ ] Which call domains and tools ship first?
 - [ ] Recording consent wording and data-retention period?
+- [ ] Which knowledge sources (policies, FAQs, catalogue) go into the RAG index first, and who owns each?
 
 ## Sources
 

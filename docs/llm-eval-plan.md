@@ -1,6 +1,6 @@
 # Voice Agent LLM Evaluation Plan
 
-_As of 2026-12-08 · owner: @abhiparashar · part of Phase 4 of the [build plan](build-plan.md)_
+_As of 2026-12-08 · owner: @abhiparashar · part of Phase 5 of the [build plan](build-plan.md)_
 
 ## Goal and scope
 
@@ -203,7 +203,7 @@ Most failed model comparisons are caused by the harness, not the models. The fir
 | Unequal serving setups | Different vLLM versions or GPUs skew latency | One vLLM version, one GPU type, identical context limits |
 | Helpful simulator | The caller LLM volunteers facts and rescues weak agents | Caller reveals hidden facts only when asked; spot-check 5% of transcripts |
 | Benchmark contamination | Public sets may be in training data | Decide on the private set; public sets are sanity checks only |
-| License surprises | Restrictive terms found after integration | Record each license before Phase 1, including the NVIDIA license and Gnani's on-request weights |
+| License surprises | Restrictive terms found after integration | Record each license before study phase 1, including the NVIDIA license and Gnani's on-request weights |
 | Model churn | A better model ships mid-study | Keep the harness reusable; re-run quarterly with new entrants |
 
 ## What you will learn

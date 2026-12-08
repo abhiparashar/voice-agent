@@ -12,3 +12,7 @@ checkpoints/
 data/raw/
 data/redacted/
 .DS_Store
+*.nsys-rep
+*.ncu-rep
+*.pt.trace.json
+perf/profiles/**/*.json

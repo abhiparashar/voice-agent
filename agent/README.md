@@ -4,7 +4,7 @@ LiveKit Agents worker (Python, CPU). **The only stateful process per call** — 
 
 | Folder | Responsibility |
 |---|---|
-| `plugins/` | `stt_twopass.py` (pass-1 stream + pass-2 final), `llm_vllm.py` (OpenAI-compatible client, abortable), `tts_maya.py` (WebSocket, cancel by context ID) |
+| `plugins/` | `stt_twopass.py` (pass-1 stream + pass-2 final), `llm_vllm.py` (OpenAI-compatible client, abortable), `tts_maya.py` (WebSocket, cancel by context ID), `rag_client.py` (`search_knowledge` tool + prefetch on partials) |
 | `turn/` | DeepFilterNet denoise, Silero VAD, turn detector, endpointing delays, barge-in rules, backchannel lists per language |
 | `dialog/` | Call state in Redis (`call.lang`, `call.voice`, history), tool router, filler audio, history truncation on barge-in |
 | `normalize/` | Per-language normalizers (₹, numbers, dates, phone, IDs), script contract checker, clause chunker (incl. danda `।`) |
